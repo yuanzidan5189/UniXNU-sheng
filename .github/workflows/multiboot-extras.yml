@@ -1,0 +1,112 @@
+name: multiboot extras (UEFI + selector only, macos-15)
+
+# Builds only the multiboot-specific UEFI payload and pre-UEFI selector from
+# the same sources as multiboot.yml.  It deliberately does not build the XNU
+# kernel (which is why it can use the readily available macos-15 runner).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extras:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: main
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: apply multiboot UEFI patch
+        run: |
+          python3 device/scripts/patch-uefi-multiboot.py \
+            --unixnu UniXNU --uefi uefi-sheng --device device --macos-part unixnu
+
+      - name: tools
+        run: |
+          brew install llvm lld cmake ninja bison pkgconf dtc unifdef blacktop/tap/ipsw
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          ln -sf "$LLD_PREFIX/bin/ld.lld" "$TOOLCHAIN_DIR/ld.lld"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          xcodebuild -version
+          "$LLVM_PREFIX/bin/clang" --version
+
+      - name: stage firmware inputs
+        run: |
+          python3 device/scripts/extract-files.py --device device
+
+      - name: build UEFI firmware
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: native
+          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+          UNIXNU_DATA_GIB: "217"
+          SHENG_RAM_GB: "12"
+          UNIXNU_FIRMWARE_DEFINES: "SHENG_RAM_GB=12"
+        run: |
+          cd UniXNU
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
+
+      - name: build selector, BootShim and FD payload
+        run: |
+          set -euo pipefail
+          mkdir -p multiboot-extras
+          "$TOOLCHAIN_DIR/clang" --target=aarch64-none-elf -std=c11 -O2 -ffreestanding -fno-builtin \
+            -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -fno-pie \
+            -fno-jump-tables -mgeneral-regs-only -mstrict-align -mcmodel=tiny -mbranch-protection=none \
+            -fno-zero-initialized-in-bss -Wall -Wextra -Werror \
+            -c device/firmware/selector/selector.c -o multiboot-extras/selector.o
+          "$TOOLCHAIN_DIR/ld.lld" -nostdlib -static --image-base=0x0 -Ttext=0x0 -e 0x0 \
+            multiboot-extras/selector.o -o multiboot-extras/selector.elf
+          "$TOOLCHAIN_DIR/llvm-objcopy" -O binary -j .text \
+            multiboot-extras/selector.elf multiboot-extras/selector.bin
+          FD_PATH=$(find uefi-sheng/Build/shengPkg -name SILICIUM_UEFI.fd | head -n 1)
+          test -f "$FD_PATH"
+          "$TOOLCHAIN_DIR/clang" --target=aarch64-linux-gnu -c uefi-sheng/BootShim/BootShim.S \
+            -o multiboot-extras/BootShim.elf -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000
+          "$TOOLCHAIN_DIR/llvm-objcopy" -O binary multiboot-extras/BootShim.elf multiboot-extras/BootShim.bin
+          cat multiboot-extras/BootShim.bin "$FD_PATH" > multiboot-extras/uefi-payload.bin
+          cp "$FD_PATH" multiboot-extras/SILICIUM_UEFI.fd
+          cp device/scripts/pack-multiboot.py multiboot-extras/pack-multiboot.py
+          ls -lh multiboot-extras
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multiboot-extras-macos-16k-12gb
+          if-no-files-found: error
+          path: multiboot-extras/
