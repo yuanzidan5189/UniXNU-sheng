@@ -384,6 +384,24 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: prepare macOS installation (root policies)
+        if: inputs.build_root_storage && inputs.os == 'macos'
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ inputs.page_size == '4k' && 'sheng_macos_4k_defconfig' || 'sheng_macos_defconfig' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_IPSW_JOBS: 16
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+          fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py
       - name: package
         working-directory: device
         env:
